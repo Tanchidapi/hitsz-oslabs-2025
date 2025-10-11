@@ -18,15 +18,24 @@ struct run {
   struct run *next;
 };
 
-struct {
+struct kmem{
   struct spinlock lock;
   struct run *freelist;
-} kmem;
+};
+
+struct kmem kmems[NCPU];
 
 void
 kinit()
 {
-  initlock(&kmem.lock, "kmem");
+  int i;
+  for(i = 0; i < NCPU; i++){
+    char *name[NCPU] = {
+      "kmem0", "kmem1", "kmem2", "kmem3",
+      "kmem4", "kmem5", "kmem6", "kmem7"
+    };
+    initlock(&kmems[i].lock, name[i]);
+  }
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -35,8 +44,24 @@ freerange(void *pa_start, void *pa_end)
 {
   char *p;
   p = (char*)PGROUNDUP((uint64)pa_start);
-  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE)
-    kfree(p);
+  
+  int current_cpu = 0;
+
+  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE){
+    if(((uint64)p % PGSIZE) != 0 || (char*)p < end || (uint64)p >= PHYSTOP)
+      panic("kfree");
+
+    struct run *r;
+    memset(p, 1, PGSIZE);
+    r = (struct run*)p;
+
+    acquire(&kmems[current_cpu].lock);
+    r -> next = kmems[current_cpu].freelist;
+    kmems[current_cpu].freelist = r;
+    release(&kmems[current_cpu].lock);
+
+    current_cpu = (current_cpu + 1) % NCPU;
+  }
 }
 
 // Free the page of physical memory pointed at by v,
@@ -47,6 +72,7 @@ void
 kfree(void *pa)
 {
   struct run *r;
+  int id;
 
   if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
@@ -56,10 +82,16 @@ kfree(void *pa)
 
   r = (struct run*)pa;
 
-  acquire(&kmem.lock);
-  r->next = kmem.freelist;
-  kmem.freelist = r;
-  release(&kmem.lock);
+  push_off();
+
+  id = cpuid();
+
+  acquire(&kmems[id].lock);
+  r->next = kmems[id].freelist;
+  kmems[id].freelist = r;
+  release(&kmems[id].lock);
+
+  pop_off();
 }
 
 // Allocate one 4096-byte page of physical memory.
@@ -70,13 +102,36 @@ kalloc(void)
 {
   struct run *r;
 
-  acquire(&kmem.lock);
-  r = kmem.freelist;
+  push_off();
+  int id = cpuid();
+
+  acquire(&kmems[id].lock);
+  
+  r = kmems[id].freelist;
   if(r)
-    kmem.freelist = r->next;
-  release(&kmem.lock);
+    kmems[id].freelist = r->next;
+  else{
+    for(int i = 0; i < NCPU; i++){
+      if(i == id)
+        continue;
+      else{
+        acquire(&kmems[i].lock);
+        r = kmems[i].freelist;
+        if(r){
+          kmems[i].freelist = r -> next;
+          release(&kmems[i].lock);
+          break;
+        }
+        release(&kmems[i].lock);
+      }
+    }
+  }
+
+  release(&kmems[id].lock);
+  pop_off();
 
   if(r)
     memset((char*)r, 5, PGSIZE); // fill with junk
+  
   return (void*)r;
 }
