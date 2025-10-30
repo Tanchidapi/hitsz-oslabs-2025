@@ -20,6 +20,8 @@ static void wakeup1(struct proc *chan);
 static void freeproc(struct proc *p);
 
 extern char trampoline[];  // trampoline.S
+extern pagetable_t kernel_pagetable; // vm.c
+extern char etext[]; // kernel.ld
 
 // initialize the proc table at boot time.
 void procinit(void) {
@@ -37,6 +39,7 @@ void procinit(void) {
     uint64 va = KSTACK((int)(p - proc));
     kvmmap(va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
     p->kstack = va;
+    p->kstack_pa = (uint64)pa;
   }
   kvminithart();
 }
@@ -117,6 +120,11 @@ found:
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 
+  // initialize k_pagetable
+  p -> k_pagetable = ukpgtblinit();
+  sync_pagetable(kernel_pagetable, p -> k_pagetable, p -> kstack, p -> kstack + PGSIZE - 1);
+  // mappages(p -> k_pagetable, p -> kstack, PGSIZE, p -> kstack_pa, PTE_R | PTE_W);
+
   return p;
 }
 
@@ -127,7 +135,10 @@ static void freeproc(struct proc *p) {
   if (p->trapframe) kfree((void *)p->trapframe);
   p->trapframe = 0;
   if (p->pagetable) proc_freepagetable(p->pagetable, p->sz);
+  // free proc's kernel pagetable
+  if(p -> k_pagetable) proc_free_kpagetable(p -> k_pagetable, p -> kstack, p -> sz);
   p->pagetable = 0;
+  p -> k_pagetable = 0;
   p->sz = 0;
   p->pid = 0;
   p->parent = 0;
@@ -174,6 +185,38 @@ void proc_freepagetable(pagetable_t pagetable, uint64 sz) {
   uvmfree(pagetable, sz);
 }
 
+void proc_free_kpagetable(pagetable_t k_pagetable, uint64 kstack_va, uint64 sz) {
+  // first to unmap all pages but do not free
+  
+  // uart unmap
+  // uvmunmap(k_pagetable, UART0, 1, 0);
+
+  // virtio mmio disk interface unmap
+  // uvmunmap(k_pagetable, VIRTIO0, 1, 0);
+
+  // CLINT do not map
+  // kvmmap(CLINT, CLINT, 0x10000, PTE_R | PTE_W);
+
+  // PLIC unmap for 0x400000 / PGSIZE = 1024 pages
+  // uvmunmap(k_pagetable, PLIC, 1024, 0);
+
+  // unmap kernel  !! text and data !! executable and read-only.
+  // uvmunmap(k_pagetable, KERNBASE, (PHYSTOP - KERNBASE) / PGSIZE, 0);
+
+  // unmap the trampoline for trap entry/exit to
+  // the highest virtual address in the kernel.
+  // uvmunmap(k_pagetable, TRAMPOLINE, 1, 0);
+
+  // unmap kstack 
+  // uvmunmap(k_pagetable, kstack_va, 1, 0);
+
+  // unmap user pagetable
+  kvmunmap(k_pagetable, MAXVA);
+
+  // then free the pages
+  freewalk(k_pagetable);
+}
+
 // a user program that calls exec("/init")
 // od -t xC initcode
 uchar initcode[] = {0x17, 0x05, 0x00, 0x00, 0x13, 0x05, 0x45, 0x02, 0x97, 0x05, 0x00, 0x00, 0x93,
@@ -193,6 +236,7 @@ void userinit(void) {
   uvminit(p->pagetable, initcode, sizeof(initcode));
   p->sz = PGSIZE;
 
+  sync_pagetable(p -> pagetable, p -> k_pagetable, 0, p ->sz);
   // prepare for the very first "return" from kernel to user.
   p->trapframe->epc = 0;      // user program counter
   p->trapframe->sp = PGSIZE;  // user stack pointer
@@ -220,6 +264,7 @@ int growproc(int n) {
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
   p->sz = sz;
+  sync_pagetable(p -> pagetable, p -> k_pagetable, 0, p -> sz);
   return 0;
 }
 
@@ -242,6 +287,8 @@ int fork(void) {
     return -1;
   }
   np->sz = p->sz;
+    
+  sync_pagetable(np -> pagetable, np -> k_pagetable, 0, np -> sz);
 
   np->parent = p;
 
@@ -430,10 +477,17 @@ void scheduler(void) {
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
+
+        w_satp(MAKE_SATP(p -> k_pagetable));
+        sfence_vma();
+
         swtch(&c->context, &p->context);
 
         // Process is done running for now.
         // It should have changed its p->state before coming back.
+        w_satp(MAKE_SATP(kernel_pagetable));
+        sfence_vma();
+
         c->proc = 0;
 
         found = 1;
@@ -442,6 +496,8 @@ void scheduler(void) {
     }
 #if !defined(LAB_FS)
     if (found == 0) {
+      w_satp(MAKE_SATP(kernel_pagetable));
+      sfence_vma();
       intr_on();
       asm volatile("wfi");
     }

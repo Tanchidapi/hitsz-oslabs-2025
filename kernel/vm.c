@@ -45,6 +45,85 @@ void kvminit() {
   kvmmap(TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X);
 }
 
+// to initialize user's kernel pagetable
+pagetable_t ukpgtblinit() {
+  pagetable_t k_pagetable = (pagetable_t)kalloc();
+
+  memset(k_pagetable, 0, PGSIZE);
+
+  // uart registers
+  sync_pagetable(kernel_pagetable, k_pagetable, UART0, UART0 + PGSIZE - 1);
+  // mappages(k_pagetable, UART0, PGSIZE, UART0, PTE_R | PTE_W);
+
+  // virtio mmio disk interface
+  sync_pagetable(kernel_pagetable, k_pagetable, VIRTIO0, VIRTIO0 + PGSIZE - 1);
+  // mappages(k_pagetable, VIRTIO0, PGSIZE, VIRTIO0, PTE_R | PTE_W);
+
+  // CLINT do not map
+  // kvmmap(CLINT, CLINT, 0x10000, PTE_R | PTE_W);
+
+  // PLIC
+  sync_pagetable(kernel_pagetable, k_pagetable, PLIC, PLIC + 0x400000 - 1);
+  // mappages(k_pagetable, PLIC, 0x400000, PLIC, PTE_R | PTE_W);
+
+  // map kernel text executable and read-only.
+  sync_pagetable(kernel_pagetable, k_pagetable, KERNBASE, (uint64)etext - 1);
+  // mappages(k_pagetable, KERNBASE, (uint64)etext - KERNBASE, KERNBASE, PTE_R | PTE_X);
+
+  // map kernel data and the physical RAM we'll make use of.
+  sync_pagetable(kernel_pagetable, k_pagetable, (uint64)etext, PHYSTOP - 1);
+  // mappages(k_pagetable, (uint64)etext, PHYSTOP - (uint64)etext, (uint64)etext, PTE_R | PTE_W);
+
+  // map the trampoline for trap entry/exit to
+  // the highest virtual address in the kernel.
+  sync_pagetable(kernel_pagetable, k_pagetable, TRAMPOLINE, TRAMPOLINE + PGSIZE - 1);
+  // mappages(k_pagetable, TRAMPOLINE, PGSIZE, (uint64)trampoline, PTE_R | PTE_X);
+
+  return k_pagetable;
+}
+
+// map user's pagetable to the process's kernel pagetable, just map the leaf pagetable
+void sync_pagetable(pagetable_t u_pagetable, pagetable_t k_pagetable, uint64 start_va, uint64 end_va) {
+
+  uint64 start = PGROUNDDOWN(start_va);
+  uint64 end = PGROUNDUP(end_va);
+  uint64 va;
+  pte_t *u_pte, *k_pte;
+  pagetable_t u_next = u_pagetable, k_next = k_pagetable;
+  
+  for(va = start; va < end; va += PGSIZE) {
+    for (int level = 2; level > 0; level--) {
+      u_pte = &u_next[PX(level, va)];
+      k_pte = &k_next[PX(level, va)];
+      if (*u_pte & PTE_V) {
+        // if it's second pagetable, copy the pte
+        if(level == 1) {
+          *k_pte = *u_pte;
+          break;
+        }
+
+        // if it's the root pagetable and the k_pte is not valid
+        // alloc a page as its next level pagetable
+        if(!(*k_pte & PTE_V)) {
+          if((k_next = (pde_t *)kalloc()) == 0) panic("sync: alloc k_pagetable error\n");
+          memset(k_next, 0, PGSIZE);
+          *k_pte = PA2PTE(k_next) | PTE_V;
+        }
+        
+        // go to the next level pagetable
+        u_next = (pagetable_t)PTE2PA(*u_pte);
+        k_next = (pagetable_t)PTE2PA(*k_pte);
+      } else {
+        break;
+      }
+    }
+    u_next = u_pagetable;
+    k_next = k_pagetable;
+  }
+  
+  sfence_vma();
+}
+
 // Switch h/w page table register to the kernel's page table,
 // and enable paging.
 void kvminithart() {
@@ -139,6 +218,26 @@ int mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
     pa += PGSIZE;
   }
   return 0;
+}
+
+void kvmunmap(pagetable_t k_pagetable, uint64 sz) {
+  uint64 a;
+  pte_t *pte;
+  pagetable_t k_next = k_pagetable;
+
+  // if(sz > 0xc000000) panic("kvmunmap: beyond address\n");
+  sz = PGROUNDUP(sz);
+  sz = PX(2, sz);
+
+  for(a = 0; a <= sz; a ++) {
+    pte = &k_pagetable[a];
+    if(*pte & PTE_V) {
+      k_next = (pagetable_t)PTE2PA(*pte);
+      memset((void *)k_next, 0, PGSIZE);
+    }
+  }
+
+  sfence_vma();
 }
 
 // Remove npages of mappings starting from va. va must be
@@ -316,21 +415,10 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
 // Copy len bytes to dst from virtual address srcva in a given page table.
 // Return 0 on success, -1 on error.
 int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
-  uint64 n, va0, pa0;
-
-  while (len > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) return -1;
-    n = PGSIZE - (srcva - va0);
-    if (n > len) n = len;
-    memmove(dst, (void *)(pa0 + (srcva - va0)), n);
-
-    len -= n;
-    dst += n;
-    srcva = va0 + PGSIZE;
-  }
-  return 0;
+  w_sstatus(r_sstatus() | SSTATUS_SUM);
+  int ret = copyin_new(pagetable, dst, srcva, len);
+  w_sstatus(r_sstatus() & ~SSTATUS_SUM);
+  return ret;
 }
 
 // Copy a null-terminated string from user to kernel.
@@ -338,38 +426,10 @@ int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
 // until a '\0', or max.
 // Return 0 on success, -1 on error.
 int copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max) {
-  uint64 n, va0, pa0;
-  int got_null = 0;
-
-  while (got_null == 0 && max > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) return -1;
-    n = PGSIZE - (srcva - va0);
-    if (n > max) n = max;
-
-    char *p = (char *)(pa0 + (srcva - va0));
-    while (n > 0) {
-      if (*p == '\0') {
-        *dst = '\0';
-        got_null = 1;
-        break;
-      } else {
-        *dst = *p;
-      }
-      --n;
-      --max;
-      p++;
-      dst++;
-    }
-
-    srcva = va0 + PGSIZE;
-  }
-  if (got_null) {
-    return 0;
-  } else {
-    return -1;
-  }
+  w_sstatus(r_sstatus() | SSTATUS_SUM);
+  int ret = copyinstr_new(pagetable, dst, srcva, max);
+  w_sstatus(r_sstatus() & ~SSTATUS_SUM);
+  return ret;
 }
 
 // check if use global kpgtbl or not
@@ -378,4 +438,42 @@ int test_pagetable() {
   uint64 gsatp = MAKE_SATP(kernel_pagetable);
   printf("test_pagetable: %d\n", satp != gsatp);
   return satp != gsatp;
+}
+
+void vmprint(pagetable_t pagetable, int layer, int L2, int L1) {
+  pte_t pte;
+  uint64 pa;
+  int i = 0;
+  
+  for(; i < 512; i++) {
+    pte = pagetable[i];
+
+    if((pte & PTE_V) && ((pte & (PTE_R | PTE_W | PTE_X)) == 0)) {
+      pa = (pte >> 10) << 12;
+      
+      printf("\n||");
+      for(int l = layer; l != 0; l--) {
+        printf("   ||");
+      }
+
+      printf("idx: %d: pa: %p, flags: ----", i, pa);
+
+      uint64 next_level = PTE2PA(pte);
+      int l2 = layer == 0 ? i : L2, l1 = layer == 1 ? i : 0;
+      vmprint((pagetable_t)next_level, layer + 1, l2, l1);
+    } else if(pte & PTE_V) {
+      pa = (pte >> 10) << 12;
+      char fr, fw, fx, fu;
+      fr = pte & PTE_R ? 'r' : '-';
+      fw = pte & PTE_W ? 'w' : '-';
+      fx = pte & PTE_X ? 'x' : '-';
+      fu = pte & PTE_U ? 'u' : '-';
+      char flag[4];
+      flag[0] = fr; flag[1] = fw; flag[2] = fx; flag[3] = fu;
+      uint64 va = ((uint64)i << 12) | ((uint64)L1 << (12 + 9)) | ((uint64)L2 << (12 + 9 + 9));
+      printf("\n||   ||   ||idx: %d: va: %p -> pa: %p, flags: %s", i, va, pa, flag);
+    }
+  }
+
+  return;
 }
